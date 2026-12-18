@@ -104,9 +104,16 @@ def launch_training_task(
         for data in tqdm(dataloader):
             with accelerator.accumulate(model):
                 if dataset.load_from_cache:
-                    loss = model({}, inputs=data)
+                    output = model({}, inputs=data)
                 else:
-                    loss = model(data)
+                    output = model(data)
+                # Training modules may return {'loss': tensor, 'metrics': {...}}.
+                # Keep backward compatibility with modules returning a tensor.
+                if isinstance(output, dict):
+                    loss = output["loss"]
+                    metrics = output.get("metrics", {})
+                else:
+                    loss, metrics = output, {}
                 accelerator.backward(loss)
                 if enable_model_cpu_offload:
                     offload_manager.after_backward()
@@ -114,7 +121,7 @@ def launch_training_task(
                 if accelerator.sync_gradients and not getattr(optimizer, "step_was_skipped", False):
                     scheduler.step()
                 optimizer.zero_grad()
-                model_logger.on_step_end(accelerator, model, save_steps, loss=loss)
+                model_logger.on_step_end(accelerator, model, save_steps, loss=loss, metrics=metrics)
         if save_steps is None:
             model_logger.on_epoch_end(accelerator, model, epoch_id)
 

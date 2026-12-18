@@ -12,6 +12,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 from torchvision.transforms import Normalize
 
 from .minimax_h3_video_vae import (
@@ -173,7 +174,7 @@ class ViT2DDecoder(nn.Module):
 
         self.apply(_init)
 
-    def forward(self, x):
+    def forward(self, x, use_gradient_checkpointing=False):
         # x: (B, in_channels, h, w), (B, out_channels, h * patch_size, w * patch_size) out.
         B, C, h, w = x.shape
         num_suffix = 1 + self.num_register_tokens
@@ -193,7 +194,10 @@ class ViT2DDecoder(nn.Module):
         rotary_pos_emb = self.pos_embed(img_ids)
 
         for block in self.transformer_blocks:
-            hidden_states = block(hidden_states, rotary_pos_emb)
+            if use_gradient_checkpointing and torch.is_grad_enabled():
+                hidden_states = checkpoint(block, hidden_states, rotary_pos_emb, use_reentrant=False)
+            else:
+                hidden_states = block(hidden_states, rotary_pos_emb)
 
         hidden_states = self.proj_out(self.norm_out(hidden_states))[:, :num_patches]
         hidden_states = hidden_states.view(B, h, w, self.out_channels, self.patch_size, self.patch_size)
@@ -343,7 +347,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         return self._stitch_tiles(rows, [overlap // ratio for overlap in y_overlaps],
                                   [overlap // ratio for overlap in x_overlaps])
 
-    def _decode(self, z, tile_decode_batch_size=32):
+    def _decode(self, z, tile_decode_batch_size=32, use_gradient_checkpointing=False):
         ratio = self.spatial_compression_ratio
         height, width = z.shape[-2] * ratio, z.shape[-1] * ratio
         y_starts, y_lens, y_overlaps = self._split_tiles(height, self.tile_size, self.tile_overlap_min)
@@ -358,8 +362,15 @@ class MiniMaxH3ImageVAE(nn.Module):
             rows.append(row)
         tiles = torch.cat([tile for row in rows for tile in row])
         batch_size = max(1, tile_decode_batch_size)
-        pixels = torch.cat([self.decoder(self.post_quant_conv(tiles[k: k + batch_size]))
-                            for k in range(0, len(tiles), batch_size)])
+        def decode_tile(tile):
+            return self.decoder(self.post_quant_conv(tile), use_gradient_checkpointing=use_gradient_checkpointing)
+
+        pixels = torch.cat([
+            checkpoint(decode_tile, tiles[k: k + batch_size], use_reentrant=False)
+            if use_gradient_checkpointing and torch.is_grad_enabled()
+            else decode_tile(tiles[k: k + batch_size])
+            for k in range(0, len(tiles), batch_size)
+        ])
         rows = [list(row) for row in pixels.unflatten(0, (len(rows), len(rows[0]), z.shape[0]))]
         return self._stitch_tiles(rows, y_overlaps, x_overlaps)
 
@@ -372,12 +383,13 @@ class MiniMaxH3ImageVAE(nn.Module):
         posterior = DiagonalGaussianDistribution(moments)
         return posterior.sample(generator=generator) if sample else posterior
 
-    def decode(self, z, tiling=True, tile_decode_batch_size=32):
+    def decode(self, z, tiling=True, tile_decode_batch_size=32, use_gradient_checkpointing=False):
         if hasattr(self.post_quant_conv, "computation_dtype") and hasattr(self.post_quant_conv, "computation_device"):
             z = z.to(dtype=self.post_quant_conv.computation_dtype, device=self.post_quant_conv.computation_device)
         else:
             z = z.to(self.post_quant_conv.weight.dtype)
-        return self._decode(z, tile_decode_batch_size) if tiling else self.decoder(self.post_quant_conv(z))
+        return self._decode(z, tile_decode_batch_size, use_gradient_checkpointing) if tiling else self.decoder(
+            self.post_quant_conv(z), use_gradient_checkpointing=use_gradient_checkpointing)
 
     def forward(self, x, tiling=True, sample=False, generator=None):
         posterior = self.encode(x, tiling=tiling)

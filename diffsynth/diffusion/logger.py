@@ -103,6 +103,17 @@ class ModelLogger:
 
     def on_step_end(self, accelerator: Accelerator, model: torch.nn.Module, save_steps=None, **kwargs):
         self.num_steps += 1
+        metrics = kwargs.get("metrics") or {}
+        if metrics:
+            from accelerate.utils import gather_object
+            local = {k: float(v.detach().float().mean().item()) if isinstance(v, torch.Tensor) else float(v)
+                     for k, v in metrics.items()}
+            # All ranks participate; sparse cosine keys only average active ranks.
+            records = gather_object([local])
+            metrics = {k: sum(row[k] for row in records if k in row) /
+                       sum(k in row for row in records) for k in set().union(*records)}
+            if "faceid/valid_samples" in metrics:
+                metrics["faceid/valid_samples"] = sum(row.get("faceid/valid_samples", 0) for row in records)
         if accelerator.is_main_process:
             if not self.loggers_initialized:
                 self.init_loggers()
@@ -110,6 +121,11 @@ class ModelLogger:
             if loss is not None:
                 for logger in self.loggers:
                     logger.log("loss", loss, self.num_steps)
+            for key, value in metrics.items():
+                # Metrics are emitted under their declared names, e.g.
+                # loss/fm, loss/faceid and faceid/cosine.
+                for logger in self.loggers:
+                    logger.log(key, value, self.num_steps)
         if save_steps is not None and self.num_steps % save_steps == 0:
             self.save_model(accelerator, model, f"step-{self.num_steps}.safetensors")
 
